@@ -28,6 +28,7 @@ import {
 } from './query-builder/function-module.js'
 import { Log, type LogConfig } from './util/log.js'
 import type { QueryExecutorProvider } from './query-executor/query-executor-provider.js'
+import { ResourceGeneration } from './util/resource-generation.js'
 import type {
   DatabaseConnection,
   QueryResult,
@@ -127,7 +128,13 @@ export class Kysely<DB>
       const adapter = dialect.createAdapter()
 
       const log = new Log(args.log ?? [])
-      const runtimeDriver = new RuntimeDriver(driver, adapter, log)
+
+      // One resource generation binds the driver (acquire/destroy) and the
+      // executor (queries/streams) to the same lifecycle epoch. `destroy()`
+      // closes it, rejecting new acquires and cancelling unfinished reads.
+      const generation = new ResourceGeneration()
+
+      const runtimeDriver = new RuntimeDriver(driver, adapter, log, generation)
 
       const connectionProvider = new DefaultConnectionProvider(runtimeDriver)
       const executor = new DefaultQueryExecutor(
@@ -135,6 +142,7 @@ export class Kysely<DB>
         adapter,
         connectionProvider,
         args.plugins ?? [],
+        generation,
       )
 
       superProps = { executor }

@@ -8,23 +8,27 @@ import type { DialectAdapter } from '../dialect/dialect-adapter.js'
 import type { QueryId } from '../util/query-id.js'
 import type { RootOperationNode } from '../operation-node/root-operation-node.js'
 import type { AbortableOperationOptions } from '../util/abort.js'
+import { ResourceGeneration } from '../util/resource-generation.js'
 
 export class DefaultQueryExecutor extends QueryExecutorBase {
   #compiler: QueryCompiler
   #adapter: DialectAdapter
   #connectionProvider: ConnectionProvider
+  #generation: ResourceGeneration
 
   constructor(
     compiler: QueryCompiler,
     adapter: DialectAdapter,
     connectionProvider: ConnectionProvider,
     plugins: KyselyPlugin[] = [],
+    generation?: ResourceGeneration,
   ) {
-    super(plugins)
+    super(plugins, generation)
 
     this.#compiler = compiler
     this.#adapter = adapter
     this.#connectionProvider = connectionProvider
+    this.#generation = generation ?? new ResourceGeneration()
   }
 
   get adapter(): DialectAdapter {
@@ -48,6 +52,7 @@ export class DefaultQueryExecutor extends QueryExecutorBase {
       this.#adapter,
       this.#connectionProvider,
       [...this.plugins, ...plugins],
+      this.#generation,
     )
   }
 
@@ -57,6 +62,7 @@ export class DefaultQueryExecutor extends QueryExecutorBase {
       this.#adapter,
       this.#connectionProvider,
       [...this.plugins, plugin],
+      this.#generation,
     )
   }
 
@@ -66,6 +72,7 @@ export class DefaultQueryExecutor extends QueryExecutorBase {
       this.#adapter,
       this.#connectionProvider,
       [plugin, ...this.plugins],
+      this.#generation,
     )
   }
 
@@ -77,6 +84,7 @@ export class DefaultQueryExecutor extends QueryExecutorBase {
       this.#adapter,
       connectionProvider,
       [...this.plugins],
+      this.#generation,
     )
   }
 
@@ -86,6 +94,7 @@ export class DefaultQueryExecutor extends QueryExecutorBase {
       this.#adapter,
       this.#connectionProvider,
       [],
+      this.#generation,
     )
   }
 }

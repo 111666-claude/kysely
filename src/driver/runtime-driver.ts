@@ -4,10 +4,15 @@ import type { QueryCompiler } from '../query-compiler/query-compiler.js'
 import type { Log } from '../util/log.js'
 import {
   type AbortableOperationOptions,
+  combineAbortSignals,
   printBackgroundFail,
   waitOrAbort,
 } from '../util/abort.js'
 import { performanceNow } from '../util/performance-now.js'
+import {
+  ResourceGeneration,
+  createDriverDestroyedError,
+} from '../util/resource-generation.js'
 import { ConnectionMutex } from './connection-mutex.js'
 import type { DatabaseConnection, QueryResult } from './database-connection.js'
 import type { Driver, TransactionSettings } from './driver.js'
@@ -20,6 +25,7 @@ import type { Driver, TransactionSettings } from './driver.js'
 export class RuntimeDriver implements Driver {
   readonly #driver: Driver
   readonly #log: Log
+  readonly #generation: ResourceGeneration
 
   #initPromise?: Promise<void>
   #initDone: boolean
@@ -27,19 +33,36 @@ export class RuntimeDriver implements Driver {
   #connections = new WeakSet<DatabaseConnection>()
   #connectionMutex?: ConnectionMutex
 
-  constructor(driver: Driver, adapter: DialectAdapter, log: Log) {
+  constructor(
+    driver: Driver,
+    adapter: DialectAdapter,
+    log: Log,
+    generation?: ResourceGeneration,
+  ) {
     this.#driver = driver
     this.#initDone = false
     this.#log = log
+    this.#generation = generation ?? new ResourceGeneration()
 
     if (adapter.supportsMultipleConnections === false) {
       this.#connectionMutex = new ConnectionMutex()
     }
   }
 
+  /**
+   * The resource generation this driver is bound to. The query executor for
+   * the same `Kysely` instance binds its queries and streams to the same
+   * generation so `destroy()` closes acquisitions and cancels reads together.
+   *
+   * @internal
+   */
+  get generation(): ResourceGeneration {
+    return this.#generation
+  }
+
   async init(options?: AbortableOperationOptions): Promise<void> {
     if (this.#destroyPromise) {
-      throw new Error('driver has already been destroyed')
+      throw createDriverDestroyedError()
     }
 
     this.#initPromise ??= this.#driver
@@ -59,50 +82,70 @@ export class RuntimeDriver implements Driver {
   async acquireConnection(
     options?: AbortableOperationOptions,
   ): Promise<DatabaseConnection> {
+    this.#generation.assertActive()
+
     if (this.#destroyPromise) {
-      throw new Error('driver has already been destroyed')
+      throw createDriverDestroyedError()
     }
 
     if (!this.#initDone) {
       await this.init(options)
     }
 
-    if (this.#connectionMutex) {
-      const lockPromise = this.#connectionMutex.obtainLock()
+    // Re-check after the lazy init await: `destroy()` may have closed the
+    // generation while initialization was in flight.
+    this.#generation.assertActive()
 
-      await waitOrAbort(
-        lockPromise,
-        options?.signal,
-        'acquireConnection:mutex',
-        () => lockPromise.then(() => this.#connectionMutex?.releaseLock()),
-      )
-    }
-
-    const connectionPromise = this.#driver.acquireConnection(options)
-
-    const connection = await waitOrAbort(
-      connectionPromise,
+    // Combine the caller's abort signal with the generation's close signal so
+    // a destroy cancels queued mutex waits and pending acquires. The scope is
+    // disposed once this acquire settles; the background release cleanup in
+    // the abort callback keeps working off the original acquire promise.
+    const abortScope = combineAbortSignals(
       options?.signal,
-      'acquireConnection:acquire',
-      () =>
-        connectionPromise
-          ?.then((connection) =>
-            this.releaseConnection(connection).catch(
-              printBackgroundFail('driver.releaseConnection'),
-            ),
-          )
-          .catch(printBackgroundFail('driver.acquireConnection')),
+      this.#generation.signal,
     )
+    const acquireSignal = abortScope.signal
 
-    if (!this.#connections.has(connection)) {
-      if (this.#needsLogging()) {
-        this.#addLogging(connection)
+    try {
+      if (this.#connectionMutex) {
+        const lockPromise = this.#connectionMutex.obtainLock()
+
+        await waitOrAbort(
+          lockPromise,
+          acquireSignal,
+          'acquireConnection:mutex',
+          () => lockPromise.then(() => this.#connectionMutex?.releaseLock()),
+        )
       }
 
-      this.#connections.add(connection)
-    }
+      const connectionPromise = this.#driver.acquireConnection(options)
 
-    return connection
+      const connection = await waitOrAbort(
+        connectionPromise,
+        acquireSignal,
+        'acquireConnection:acquire',
+        () =>
+          connectionPromise
+            ?.then((connection) =>
+              this.releaseConnection(connection).catch(
+                printBackgroundFail('driver.releaseConnection'),
+              ),
+            )
+            .catch(printBackgroundFail('driver.acquireConnection')),
+      )
+
+      if (!this.#connections.has(connection)) {
+        if (this.#needsLogging()) {
+          this.#addLogging(connection)
+        }
+
+        this.#connections.add(connection)
+      }
+
+      return connection
+    } finally {
+      abortScope.dispose()
+    }
   }
 
   async releaseConnection(
@@ -187,6 +230,13 @@ export class RuntimeDriver implements Driver {
     }
 
     await waitOrAbort(this.#initPromise, options?.signal, 'destroy:initPromise')
+
+    // Close the resource generation BEFORE tearing down the underlying driver.
+    // This synchronously rejects new acquires and aborts every query/stream
+    // bound to this generation so unfinished reads are cancelled. The original
+    // error from the underlying driver's close is still propagated unchanged
+    // through `#destroyPromise` below.
+    this.#generation.close()
 
     this.#destroyPromise ??= this.#driver.destroy(options).catch((reason) => {
       // ensure `destroy` is retried later.

@@ -162,6 +162,63 @@ export function printBackgroundFail(name: string): (reason: unknown) => void {
     )
 }
 
+/**
+ * A composite abort signal that aborts when any of the source signals aborts.
+ *
+ * The composite is aborted with the reason of the first source that aborts
+ * (sources that are already aborted at combination time win in argument
+ * order). Callers MUST call {@link CombinedAbortSignal.dispose} when the
+ * operation finishes so the forwarding listeners are removed from the
+ * long-lived source signals — otherwise repeated operations would accumulate
+ * listeners on them.
+ */
+export interface CombinedAbortSignal {
+  readonly signal: AbortSignal
+  dispose(): void
+}
+
+export function combineAbortSignals(
+  ...signals: Array<AbortSignal | undefined>
+): CombinedAbortSignal {
+  const controller = new AbortController()
+  const forwarders: Array<{
+    source: AbortSignal
+    listener: () => void
+  }> = []
+
+  for (const source of signals) {
+    if (!source) {
+      continue
+    }
+
+    if (source.aborted) {
+      if (!controller.signal.aborted) {
+        controller.abort(source.reason)
+      }
+      continue
+    }
+
+    const listener = () => {
+      if (!controller.signal.aborted) {
+        controller.abort(source.reason)
+      }
+    }
+
+    source.addEventListener('abort', listener, { once: true })
+    forwarders.push({ source, listener })
+  }
+
+  return {
+    signal: controller.signal,
+    dispose() {
+      for (const { source, listener } of forwarders) {
+        source.removeEventListener('abort', listener)
+      }
+      forwarders.length = 0
+    },
+  }
+}
+
 function decorateWithTiming(reason: any, timing: string): void {
   if (
     reason !== null &&

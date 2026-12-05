@@ -15,20 +15,38 @@ import {
   type AbortableQueryOptions,
   ABORTED,
   assertNotAborted,
+  combineAbortSignals,
   getInflightQueryAbortHandler,
   printBackgroundFail,
   throwReasonWithTiming,
 } from '../util/abort.js'
 import { Deferred } from '../util/deferred.js'
+import { ResourceGeneration } from '../util/resource-generation.js'
 import type { RootOperationNode } from '../operation-node/root-operation-node.js'
 
 const NO_PLUGINS: ReadonlyArray<KyselyPlugin> = freeze([])
 
 export abstract class QueryExecutorBase implements QueryExecutor {
   readonly #plugins: ReadonlyArray<KyselyPlugin>
+  readonly #generation: ResourceGeneration
 
-  constructor(plugins: ReadonlyArray<KyselyPlugin> = NO_PLUGINS) {
+  constructor(
+    plugins: ReadonlyArray<KyselyPlugin> = NO_PLUGINS,
+    generation?: ResourceGeneration,
+  ) {
     this.#plugins = plugins
+    this.#generation = generation ?? new ResourceGeneration()
+  }
+
+  /**
+   * The resource generation all queries and streams executed by this executor
+   * are bound to. It is shared with the `RuntimeDriver` of the same `Kysely`
+   * instance and closed by `destroy()`.
+   *
+   * @internal
+   */
+  protected get generation(): ResourceGeneration {
+    return this.#generation
   }
 
   abstract get adapter(): DialectAdapter
@@ -74,108 +92,117 @@ export abstract class QueryExecutorBase implements QueryExecutor {
     compiledQuery: CompiledQuery,
     options?: AbortableQueryOptions,
   ): Promise<QueryResult<R>> {
-    const { inflightQueryAbortStrategy = 'ignore query', signal } =
+    const { inflightQueryAbortStrategy = 'ignore query', signal: userSignal } =
       options || {}
 
-    // intentionally isolating the simple common case from the new cancellation flow.
-    if (!signal) {
-      const result = await this.provideConnection(async (connection) => {
-        return await connection.executeQuery(compiledQuery)
-      }, options)
-
-      return await this.#transformResult<R>(result, compiledQuery.queryId)
-    }
-
-    assertNotAborted(signal, 'before query execution')
-
-    options = freeze({ signal })
-
-    const { connection, release } = await provideControlledConnection(
-      this,
-      options,
-    )
-
-    const controlConnectionProvider = this.provideConnection.bind(this)
-    const { promise: abortPromise, resolve } = new Deferred<typeof ABORTED>()
-
-    const abortListener = () => resolve(ABORTED)
-    signal.addEventListener('abort', abortListener, { once: true })
+    // Bind the query to the current resource generation. The generation signal
+    // is aborted by `Kysely.destroy()` even when the caller didn't pass a signal,
+    // so a query in flight when the driver is closed is cancelled instead of
+    // leaving its read and connection occupied.
+    const abortScope = combineAbortSignals(userSignal, this.generation.signal)
+    const signal = abortScope.signal
 
     try {
-      assertNotAborted(signal, 'before query execution', release)
+      assertNotAborted(signal, 'before query execution')
 
-      const inflightQueryAbortHandler = getInflightQueryAbortHandler(
-        inflightQueryAbortStrategy,
-        connection,
-        release,
-      )
+      // The database-side abort strategy is a caller opt-in tied to a caller
+      // signal; generation close only drives the generic signal/race teardown.
+      const effectiveAbortStrategy = userSignal
+        ? inflightQueryAbortStrategy
+        : 'ignore query'
 
-      if (inflightQueryAbortHandler && connection.collectSessionInfo) {
-        assertNotAborted(signal, 'before query execution', release)
+      options = freeze({ signal })
 
-        const collectPromise = connection.collectSessionInfo()
-
-        const result = await Promise.race([abortPromise, collectPromise]).catch(
-          (error) => {
-            release()
-            throw error
-          },
-        )
-
-        if (result === ABORTED) {
-          void collectPromise
-            .catch(printBackgroundFail('collectSessionInfo'))
-            .finally(release)
-
-          throwReasonWithTiming(signal.reason, 'before query execution')
-        }
-      }
-
-      const queryPromise = connection.executeQuery(compiledQuery, options)
-
-      const result = await Promise.race([abortPromise, queryPromise])
-        // only the query can error. in that case, we want to release immediately.
-        .catch((error) => {
-          release()
-          throw error
-        })
-
-      if (result === ABORTED) {
-        void Promise.allSettled([
-          queryPromise.catch(printBackgroundFail('query')),
-          inflightQueryAbortHandler?.(controlConnectionProvider).catch(
-            printBackgroundFail('inflightQueryAbortHandler'),
-          ),
-        ])
-          // the abort handler might use the same connection that runs the query.
-          .finally(release)
-
-        throwReasonWithTiming(signal.reason, 'during query execution')
-      } else {
-        release()
-      }
-
-      const transformPromise = this.#transformResult<R>(
-        result,
-        compiledQuery.queryId,
+      const { connection, release } = await provideControlledConnection(
+        this,
         options,
       )
 
-      const transformedResult = await Promise.race([
-        abortPromise,
-        transformPromise,
-      ])
+      const controlConnectionProvider = this.provideConnection.bind(this)
+      const { promise: abortPromise, resolve } = new Deferred<typeof ABORTED>()
 
-      if (transformedResult === ABORTED) {
-        transformPromise.catch(printBackgroundFail('plugins.transformResult'))
+      const abortListener = () => resolve(ABORTED)
+      signal.addEventListener('abort', abortListener, { once: true })
 
-        throwReasonWithTiming(signal.reason, 'during result transformation')
+      try {
+        assertNotAborted(signal, 'before query execution', release)
+
+        const inflightQueryAbortHandler = getInflightQueryAbortHandler(
+          effectiveAbortStrategy,
+          connection,
+          release,
+        )
+
+        if (inflightQueryAbortHandler && connection.collectSessionInfo) {
+          assertNotAborted(signal, 'before query execution', release)
+
+          const collectPromise = connection.collectSessionInfo()
+
+          const result = await Promise.race([
+            abortPromise,
+            collectPromise,
+          ]).catch((error) => {
+            release()
+            throw error
+          })
+
+          if (result === ABORTED) {
+            void collectPromise
+              .catch(printBackgroundFail('collectSessionInfo'))
+              .finally(release)
+
+            throwReasonWithTiming(signal.reason, 'before query execution')
+          }
+        }
+
+        const queryPromise = connection.executeQuery(compiledQuery, options)
+
+        const result = await Promise.race([abortPromise, queryPromise])
+          // only the query can error. in that case, we want to release immediately.
+          .catch((error) => {
+            release()
+            throw error
+          })
+
+        if (result === ABORTED) {
+          void Promise.allSettled([
+            queryPromise.catch(printBackgroundFail('query')),
+            inflightQueryAbortHandler?.(controlConnectionProvider).catch(
+              printBackgroundFail('inflightQueryAbortHandler'),
+            ),
+          ])
+            // the abort handler might use the same connection that runs the query.
+            .finally(release)
+
+          throwReasonWithTiming(signal.reason, 'during query execution')
+        } else {
+          release()
+        }
+
+        const transformPromise = this.#transformResult<R>(
+          result,
+          compiledQuery.queryId,
+          options,
+        )
+
+        const transformedResult = await Promise.race([
+          abortPromise,
+          transformPromise,
+        ])
+
+        if (transformedResult === ABORTED) {
+          transformPromise.catch(printBackgroundFail('plugins.transformResult'))
+
+          throwReasonWithTiming(signal.reason, 'during result transformation')
+        }
+
+        return transformedResult
+      } finally {
+        resolve(ABORTED)
+        signal.removeEventListener('abort', abortListener)
       }
-
-      return transformedResult
     } finally {
-      resolve(ABORTED)
-      signal.removeEventListener('abort', abortListener)
+      abortScope.dispose()
     }
   }
 
@@ -184,61 +211,61 @@ export abstract class QueryExecutorBase implements QueryExecutor {
     chunkSize: number,
     options?: AbortableOperationOptions,
   ): AsyncIterableIterator<QueryResult<R>> {
-    const { signal } = options || {}
+    const { signal: userSignal } = options || {}
 
-    if (!signal) {
-      const { connection, release } = await provideControlledConnection(this)
+    // Bind the stream to the resource generation as well: closing the owning
+    // `Kysely` aborts the signal handed to the connection and the loop races
+    // pending reads against it, so an unfinished stream read is cancelled and
+    // the underlying iterator is returned instead of keeping the connection
+    // and background reads occupied.
+    const abortScope = combineAbortSignals(userSignal, this.generation.signal)
+    const signal = abortScope.signal
+    const streamOptions = freeze({ signal })
 
-      try {
-        for await (const result of connection.streamQuery(
-          compiledQuery,
-          chunkSize,
-        )) {
-          yield await this.#transformResult<R>(
-            result,
-            compiledQuery.queryId,
-            options,
-          )
-        }
-      } finally {
-        release()
-      }
-
-      return
-    }
-
-    options = freeze({ signal })
-
-    assertNotAborted(signal, 'before connection acquisition')
-
-    const { connection, release } = await provideControlledConnection(
-      this,
-      options,
-    )
-
-    const { promise: abortPromise, resolve } = new Deferred<typeof ABORTED>()
-
-    const abortListener = () => resolve(ABORTED)
-    signal.addEventListener('abort', abortListener, { once: true })
-
+    let connection: DatabaseConnection | undefined
+    let release: (() => void) | undefined
     let asyncIterator: AsyncIterableIterator<QueryResult<R>> | undefined
     let releasePrerequisite: Promise<unknown> | undefined
 
-    assertNotAborted(signal, 'before query streaming', release)
-
-    const { queryId } = compiledQuery
-
     try {
-      asyncIterator = connection.streamQuery(compiledQuery, chunkSize, options)
+      assertNotAborted(signal, 'before connection acquisition')
+
+      const controlledConnection = await provideControlledConnection(
+        this,
+        streamOptions,
+      )
+      connection = controlledConnection.connection
+      release = controlledConnection.release
+
+      assertNotAborted(signal, 'before query streaming', release)
+
+      const { queryId } = compiledQuery
+
+      asyncIterator = connection.streamQuery(
+        compiledQuery,
+        chunkSize,
+        streamOptions,
+      )
 
       while (true) {
         assertNotAborted(signal, 'during query streaming')
 
+        // A fresh abort race per wait keeps the abort deferred and its signal
+        // listener local to this iteration and disposes them as soon as the
+        // wait settles. Racing every row against one stream-long abort promise
+        // would accumulate reactions (and retain every row) for the stream's
+        // lifetime (see kysely#2419).
+        const nextRace = createAbortRace(signal)
         const nextPromise = asyncIterator.next()
 
-        const result = await Promise.race([abortPromise, nextPromise])
+        let nextResult: IteratorResult<QueryResult<R>> | typeof ABORTED
+        try {
+          nextResult = await nextRace.race(nextPromise)
+        } finally {
+          nextRace.dispose()
+        }
 
-        if (result === ABORTED) {
+        if (nextResult === ABORTED) {
           releasePrerequisite = nextPromise.catch(
             printBackgroundFail('iterator.next'),
           )
@@ -246,20 +273,25 @@ export abstract class QueryExecutorBase implements QueryExecutor {
           throwReasonWithTiming(signal.reason, 'during query streaming')
         }
 
-        if (result.done) {
+        if (nextResult.done) {
           break
         }
 
+        // Attach the abort race BEFORE starting the transformation: a plugin's
+        // `transformResult` may abort the signal synchronously while it runs.
+        const transformRace = createAbortRace(signal)
         const transformPromise = this.#transformResult<R>(
-          result.value,
+          nextResult.value,
           queryId,
-          options,
+          streamOptions,
         )
 
-        const transformedResult = await Promise.race([
-          abortPromise,
-          transformPromise,
-        ])
+        let transformedResult: QueryResult<R> | typeof ABORTED
+        try {
+          transformedResult = await transformRace.race(transformPromise)
+        } finally {
+          transformRace.dispose()
+        }
 
         if (transformedResult === ABORTED) {
           releasePrerequisite = transformPromise.catch(
@@ -272,16 +304,17 @@ export abstract class QueryExecutorBase implements QueryExecutor {
         yield transformedResult
       }
     } finally {
-      resolve(ABORTED)
-      signal.removeEventListener('abort', abortListener)
-
       const cleanup = (asyncIterator?.return?.() || Promise.resolve())
         .finally(() => releasePrerequisite)
-        .finally(release)
+        .finally(() => release?.())
 
       if (!releasePrerequisite) {
         await cleanup
       }
+
+      // Remove the forwarding listeners from the caller and generation signals
+      // even if acquisition or an early abort assertion failed.
+      abortScope.dispose()
     }
   }
 
@@ -307,4 +340,34 @@ export abstract class QueryExecutorBase implements QueryExecutor {
 
     return result
   }
+}
+
+/**
+ * Creates a per-wait abort race for a stream iteration.
+ *
+ * The abort deferred and the `abort` listener are local to a single `next()`
+ * or result-transformation wait and are disposed by {@link AbortRace.dispose}
+ * as soon as the race settles. This avoids accumulating reactions (and the
+ * rows they close over) on a stream-long abort promise.
+ */
+function createAbortRace(signal: AbortSignal): AbortRace {
+  const { promise: abortPromise, resolve } = new Deferred<typeof ABORTED>()
+
+  const abortListener = () => resolve(ABORTED)
+  signal.addEventListener('abort', abortListener, { once: true })
+
+  return {
+    race<T>(promise: Promise<T>): Promise<T | typeof ABORTED> {
+      return Promise.race([promise, abortPromise])
+    },
+    dispose(): void {
+      signal.removeEventListener('abort', abortListener)
+      resolve(ABORTED)
+    },
+  }
+}
+
+interface AbortRace {
+  race<T>(promise: Promise<T>): Promise<T | typeof ABORTED>
+  dispose(): void
 }
