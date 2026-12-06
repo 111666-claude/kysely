@@ -12,14 +12,17 @@ import { RuntimeDriver } from './driver/runtime-driver.js'
 import {
   AbortedTransactionError,
   CommittedTransactionError,
-  isAbortedTransactionError,
-  isCommittedTransactionError,
 } from './driver/errors.js'
 import { SingleConnectionProvider } from './driver/single-connection-provider.js'
+import {
+  TransactionOperationCounter,
+  TransactionTicket,
+} from './driver/transaction-ticket.js'
 import {
   type Driver,
   type IsolationLevel,
   type AccessMode,
+  type TransactionSettings,
   validateTransactionSettings,
 } from './driver/driver.js'
 import {
@@ -1002,50 +1005,94 @@ export class TransactionBuilder<DB> {
   }
 
   async execute<T>(callback: (trx: Transaction<DB>) => Promise<T>): Promise<T> {
-    const { isolationLevel, accessMode, ...kyselyProps } = this.#props
-    const settings = { isolationLevel, accessMode }
+    const { isolationLevel, accessMode } = this.#props
+    const settings: TransactionSettings = { isolationLevel, accessMode }
 
     validateTransactionSettings(settings)
 
-    return this.#props.executor.provideConnection(async (connection) => {
-      const transactionState: ControlledTransactionState = {
-        status: 'active',
-      }
+    const execution = this.#runTransaction(callback, settings)
+
+    // Let `Kysely.destroy` wait for the whole callback transaction scope,
+    // including its commit/rollback, before tearing the driver down. The
+    // tracking branch must handle rejection too so it never produces an
+    // unhandled rejection (the caller owns the original promise).
+    const untrackScope = this.#props.driver.trackTransactionScope?.(execution)
+    void execution.then(
+      () => untrackScope?.(),
+      () => untrackScope?.(),
+    )
+
+    return execution
+  }
+
+  async #runTransaction<T>(
+    callback: (trx: Transaction<DB>) => Promise<T>,
+    settings: TransactionSettings,
+  ): Promise<T> {
+    const kyselyProps = this.#props
+
+    return kyselyProps.executor.provideConnection(async (connection) => {
+      // The ticket coordinates the transaction's terminal state, idempotent
+      // release and drain tracking. The connection itself stays exclusively
+      // serialized by the SingleConnectionProvider queue below — the same
+      // proven queue the transaction paths always used. Commit/rollback are
+      // enqueued on that queue instead of touching the connection directly,
+      // so a query still in flight (or still queued) when the callback
+      // settles can never race the terminal command or the release.
+      const ticket = new TransactionTicket()
+      const untrackTransaction = kyselyProps.driver.trackTransaction?.(ticket)
+      void ticket.settled.then(() => untrackTransaction?.())
+
+      const connectionProvider = new TransactionOperationCounter(
+        ticket,
+        new SingleConnectionProvider(connection),
+      )
 
       const executor = new NotCommittedOrRolledBackAssertingExecutor(
-        this.#props.executor.withConnectionProvider(
-          new SingleConnectionProvider(connection),
-        ),
-        transactionState,
+        kyselyProps.executor.withConnectionProvider(connectionProvider),
+        ticket,
       )
 
       const transaction = new Transaction<DB>({ ...kyselyProps, executor })
 
       let transactionBegun = false
       try {
-        await this.#props.driver.beginTransaction(connection, settings)
+        await kyselyProps.driver.beginTransaction(connection, settings)
         transactionBegun = true
 
         const result = await callback(transaction)
 
-        if (transactionState.status === 'aborted') {
+        if (ticket.status === 'aborted') {
           throw new AbortedTransactionError()
         }
 
-        if (transactionState.status === 'committed') {
+        if (ticket.status === 'committed') {
           throw new CommittedTransactionError()
         }
 
-        await this.#props.driver.commitTransaction(connection)
-        transactionState.status = 'committed'
+        // Go through the ticket queue so this waits for any ongoing or queued
+        // query and never runs concurrently with one on the same connection.
+        await executor.provideConnection(async (trxConnection) => {
+          await kyselyProps.driver.commitTransaction(trxConnection)
+        })
+        ticket.commit()
 
         return result
       } catch (error) {
-        endTransactionOnError(transactionState, error)
+        ticket.noteError(error)
 
-        if (transactionBegun && transactionState.status === 'active') {
-          await this.#props.driver.rollbackTransaction(connection)
-          transactionState.status = 'rolled back'
+        if (transactionBegun && ticket.status === 'active') {
+          // Route rollback through the same exclusive queue for the same
+          // reason as commit. The ticket is always marked rolled back so the
+          // transaction handle reaches a terminal state even if the rollback
+          // command itself fails.
+          try {
+            await executor.provideConnection(async (trxConnection) => {
+              await kyselyProps.driver.rollbackTransaction(trxConnection)
+            })
+          } finally {
+            ticket.rollback()
+          }
         }
 
         throw error
@@ -1090,23 +1137,39 @@ export class ControlledTransactionBuilder<DB> {
 
     const connection = await provideControlledConnection(this.#props.executor)
 
+    // The ticket coordinates the terminal state and makes the controlled
+    // connection release idempotent; the SingleConnectionProvider below keeps
+    // exclusive serialization of all operations on the checked-out connection.
+    const ticket = new TransactionTicket(connection.release)
+
+    const connectionProvider = new TransactionOperationCounter(
+      ticket,
+      new SingleConnectionProvider(connection.connection),
+    )
+
+    const executor = new NotCommittedOrRolledBackAssertingExecutor(
+      this.#props.executor.withConnectionProvider(connectionProvider),
+      ticket,
+    )
+
+    // Register the ticket so `destroy` waits for its queued/running
+    // operations to drain. The ticket unregisters once the transaction
+    // reaches a terminal state and releases its lease.
+    const untrackTransaction = this.#props.driver.trackTransaction?.(ticket)
+    void ticket.settled.then(() => untrackTransaction?.())
+
     try {
       await this.#props.driver.beginTransaction(connection.connection, settings)
     } catch (error) {
-      connection.release()
+      ticket.rollback()
       throw error
     }
 
     return new ControlledTransaction({
       ...props,
       connection,
-      transactionState: {
-        status: 'active',
-        release: connection.release,
-      },
-      executor: this.#props.executor.withConnectionProvider(
-        new SingleConnectionProvider(connection.connection),
-      ),
+      ticket,
+      executor,
     })
   }
 }
@@ -1123,10 +1186,10 @@ export class ControlledTransaction<
       ...props,
       executor: new NotCommittedOrRolledBackAssertingExecutor(
         props.executor,
-        props.transactionState,
+        props.ticket,
       ),
     }
-    const { connection, transactionState, ...transactionProps } = props
+    const { connection, ticket, ...transactionProps } = props
     super(transactionProps)
 
     this.#props = freeze(props)
@@ -1136,13 +1199,13 @@ export class ControlledTransaction<
   }
 
   get isCommitted(): boolean {
-    return this.#props.transactionState.status === 'committed'
+    return this.#props.ticket.status === 'committed'
   }
 
   get isRolledBack(): boolean {
     return (
-      this.#props.transactionState.status === 'rolled back' ||
-      this.#props.transactionState.status === 'aborted'
+      this.#props.ticket.status === 'rolled back' ||
+      this.#props.ticket.status === 'aborted'
     )
   }
 
@@ -1190,8 +1253,9 @@ export class ControlledTransaction<
       await this.#props.executor.provideConnection(async (connection) => {
         await this.#props.driver.commitTransaction(connection)
 
-        this.#props.transactionState.status = 'committed'
-        this.#props.connection.release()
+        // The ticket performs the single terminal transition and releases the
+        // exclusive connection lease exactly once.
+        this.#props.ticket.commit()
       })
     })
   }
@@ -1244,8 +1308,10 @@ export class ControlledTransaction<
         try {
           await this.#props.driver.rollbackTransaction(connection)
         } finally {
-          this.#props.transactionState.status = 'rolled back'
-          this.#props.connection.release()
+          // Mark the ticket rolled back and release the lease even if the
+          // rollback failed, so the transaction can't be used afterwards and
+          // the connection isn't leaked. The ticket makes this idempotent.
+          this.#props.ticket.rollback()
         }
       })
     })
@@ -1507,14 +1573,9 @@ export class ControlledTransaction<
   }
 }
 
-interface ControlledTransactionState {
-  status: 'active' | 'committed' | 'rolled back' | 'aborted'
-  readonly release?: () => void
-}
-
 interface ControlledTransactionProps extends KyselyProps {
   readonly connection: ControlledConnection
-  readonly transactionState: ControlledTransactionState
+  readonly ticket: TransactionTicket
 }
 
 export class Command<T> {
@@ -1540,17 +1601,14 @@ export class Command<T> {
  */
 class NotCommittedOrRolledBackAssertingExecutor implements QueryExecutor {
   readonly #executor: QueryExecutor
-  readonly #transactionState: ControlledTransactionState
+  readonly #ticket: TransactionTicket
 
-  constructor(
-    executor: QueryExecutor,
-    transactionState: ControlledTransactionState,
-  ) {
+  constructor(executor: QueryExecutor, ticket: TransactionTicket) {
     this.#executor =
       executor instanceof NotCommittedOrRolledBackAssertingExecutor
         ? executor.#executor
         : executor
-    this.#transactionState = transactionState
+    this.#ticket = ticket
   }
 
   get adapter() {
@@ -1576,14 +1634,14 @@ class NotCommittedOrRolledBackAssertingExecutor implements QueryExecutor {
     consumer: (connection: DatabaseConnection) => Promise<T>,
     options?: AbortableOperationOptions,
   ): Promise<T> {
-    assertNotCommittedOrRolledBack(this.#transactionState)
+    this.#ticket.assertActive()
 
     return this.#executor.provideConnection(async (connection) => {
-      assertNotCommittedOrRolledBack(this.#transactionState)
+      this.#ticket.assertActive()
       try {
         return await consumer(connection)
       } catch (error) {
-        endTransactionOnError(this.#transactionState, error)
+        this.#ticket.noteError(error)
 
         throw error
       }
@@ -1594,14 +1652,14 @@ class NotCommittedOrRolledBackAssertingExecutor implements QueryExecutor {
     compiledQuery: CompiledQuery<R>,
     options?: AbortableQueryOptions,
   ): Promise<QueryResult<R>> {
-    assertNotCommittedOrRolledBack(this.#transactionState)
+    this.#ticket.assertActive()
 
     try {
       return await this.#executor
         .withConnectionProvider(this)
         .executeQuery(compiledQuery, options)
     } catch (error) {
-      endTransactionOnError(this.#transactionState, error)
+      this.#ticket.noteError(error)
 
       throw error
     }
@@ -1612,14 +1670,14 @@ class NotCommittedOrRolledBackAssertingExecutor implements QueryExecutor {
     chunkSize: number,
     options?: AbortableOperationOptions,
   ): AsyncIterableIterator<QueryResult<R>> {
-    assertNotCommittedOrRolledBack(this.#transactionState)
+    this.#ticket.assertActive()
 
     try {
       yield* this.#executor
         .withConnectionProvider(this)
         .stream(compiledQuery, chunkSize, options)
     } catch (error) {
-      endTransactionOnError(this.#transactionState, error)
+      this.#ticket.noteError(error)
 
       throw error
     }
@@ -1630,70 +1688,35 @@ class NotCommittedOrRolledBackAssertingExecutor implements QueryExecutor {
   ): QueryExecutor {
     return new NotCommittedOrRolledBackAssertingExecutor(
       this.#executor.withConnectionProvider(connectionProvider),
-      this.#transactionState,
+      this.#ticket,
     )
   }
 
   withPlugin(plugin: KyselyPlugin): QueryExecutor {
     return new NotCommittedOrRolledBackAssertingExecutor(
       this.#executor.withPlugin(plugin),
-      this.#transactionState,
+      this.#ticket,
     )
   }
 
   withPlugins(plugins: ReadonlyArray<KyselyPlugin>): QueryExecutor {
     return new NotCommittedOrRolledBackAssertingExecutor(
       this.#executor.withPlugins(plugins),
-      this.#transactionState,
+      this.#ticket,
     )
   }
 
   withPluginAtFront(plugin: KyselyPlugin): QueryExecutor {
     return new NotCommittedOrRolledBackAssertingExecutor(
       this.#executor.withPluginAtFront(plugin),
-      this.#transactionState,
+      this.#ticket,
     )
   }
 
   withoutPlugins(): QueryExecutor {
     return new NotCommittedOrRolledBackAssertingExecutor(
       this.#executor.withoutPlugins(),
-      this.#transactionState,
+      this.#ticket,
     )
-  }
-}
-
-function assertNotCommittedOrRolledBack(
-  transactionState: ControlledTransactionState,
-): void {
-  if (transactionState.status === 'aborted') {
-    throw new AbortedTransactionError()
-  }
-
-  if (transactionState.status === 'committed') {
-    throw new CommittedTransactionError()
-  }
-
-  if (transactionState.status !== 'active') {
-    throw new Error('Transaction is already rolled back')
-  }
-}
-
-function endTransactionOnError(
-  transactionState: ControlledTransactionState,
-  error: unknown,
-): void {
-  if (transactionState.status !== 'active') {
-    return
-  }
-
-  if (isAbortedTransactionError(error)) {
-    transactionState.status = 'aborted'
-  } else if (isCommittedTransactionError(error)) {
-    transactionState.status = 'committed'
-  }
-
-  if (transactionState.status !== 'active') {
-    transactionState.release?.()
   }
 }

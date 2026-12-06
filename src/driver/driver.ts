@@ -8,6 +8,7 @@ import type { QueryCompiler } from '../query-compiler/query-compiler.js'
 import type { ArrayItemType } from '../util/type-utils.js'
 import type { DatabaseConnection } from './database-connection.js'
 import type { AbortableOperationOptions } from '../util/abort.js'
+import type { TransactionTicket } from './transaction-ticket.js'
 
 /**
  * A Driver creates and releases {@link DatabaseConnection | database connections}
@@ -91,6 +92,28 @@ export interface Driver {
     connection: DatabaseConnection,
     options?: AbortableOperationOptions,
   ): Promise<void>
+
+  /**
+   * Registers an active controlled-transaction ticket so {@link destroy} can
+   * wait for its queued/running operations to drain before tearing the
+   * driver down.
+   *
+   * Drivers that don't coordinate transaction lifetimes don't need to
+   * implement this; `RuntimeDriver` provides the registry for the drivers
+   * Kysely wraps.
+   *
+   * @internal
+   */
+  trackTransaction?(ticket: TransactionTicket): () => void
+
+  /**
+   * Registers the full execution scope of a callback-style transaction
+   * (`db.transaction().execute`) so {@link destroy} waits for its commit or
+   * rollback to finish.
+   *
+   * @internal
+   */
+  trackTransactionScope?(scope: Promise<unknown>): () => void
 
   /**
    * Destroys the driver and releases all resources.

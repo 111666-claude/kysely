@@ -11,6 +11,7 @@ import { performanceNow } from '../util/performance-now.js'
 import { ConnectionMutex } from './connection-mutex.js'
 import type { DatabaseConnection, QueryResult } from './database-connection.js'
 import type { Driver, TransactionSettings } from './driver.js'
+import type { TransactionTicket } from './transaction-ticket.js'
 
 /**
  * A small wrapper around {@link Driver} that makes sure the driver is
@@ -26,6 +27,8 @@ export class RuntimeDriver implements Driver {
   #destroyPromise?: Promise<void>
   #connections = new WeakSet<DatabaseConnection>()
   #connectionMutex?: ConnectionMutex
+  #transactionTickets = new Set<TransactionTicket>()
+  #transactionScopes = new Set<Promise<unknown>>()
 
   constructor(driver: Driver, adapter: DialectAdapter, log: Log) {
     this.#driver = driver
@@ -114,6 +117,42 @@ export class RuntimeDriver implements Driver {
     this.#connectionMutex?.releaseLock()
   }
 
+  /**
+   * @internal
+   */
+  trackTransaction(ticket: TransactionTicket): () => void {
+    this.#transactionTickets.add(ticket)
+
+    let unregistered = false
+
+    return () => {
+      if (unregistered) {
+        return
+      }
+
+      unregistered = true
+      this.#transactionTickets.delete(ticket)
+    }
+  }
+
+  /**
+   * @internal
+   */
+  trackTransactionScope(scope: Promise<unknown>): () => void {
+    this.#transactionScopes.add(scope)
+
+    let unregistered = false
+
+    return () => {
+      if (unregistered) {
+        return
+      }
+
+      unregistered = true
+      this.#transactionScopes.delete(scope)
+    }
+  }
+
   async beginTransaction(
     connection: DatabaseConnection,
     settings: TransactionSettings,
@@ -187,6 +226,22 @@ export class RuntimeDriver implements Driver {
     }
 
     await waitOrAbort(this.#initPromise, options?.signal, 'destroy:initPromise')
+
+    // Wait for transactions that still hold a connection before tearing the
+    // driver down:
+    //  1. Callback-style transactions own their whole scope here, so wait for
+    //     their commit/rollback (and any queued work inside them) to settle.
+    //  2. Controlled transactions are driven by the caller, so wait for their
+    //     currently queued/running operations to drain. An idle transaction the
+    //     caller left open doesn't block shutdown; the driver close below
+    //     releases its resources.
+    // This ensures closing the database never cuts off a running transaction
+    // or lets queued queries run against a connection that's being torn down.
+    await Promise.allSettled([...this.#transactionScopes])
+
+    await Promise.allSettled(
+      [...this.#transactionTickets].map((ticket) => ticket.whenDrained()),
+    )
 
     this.#destroyPromise ??= this.#driver.destroy(options).catch((reason) => {
       // ensure `destroy` is retried later.
