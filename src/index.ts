@@ -49,6 +49,7 @@ export type * from './query-executor/query-executor-provider.js'
 
 export * from './query-compiler/default-query-compiler.js'
 export * from './query-compiler/compiled-query.js'
+export * from './query-compiler/capability/index.js'
 
 export * from './schema/schema-module.js'
 export * from './schema/create-table-builder.js'
