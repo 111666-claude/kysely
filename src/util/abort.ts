@@ -121,6 +121,49 @@ export function throwReasonWithTiming(reason: any, timing: string): never {
 
 export const ABORTED: unique symbol = {} as never
 
+/**
+ * A short-lived race between an operation promise and an abort signal.
+ *
+ * Unlike racing every row of a stream against one abort promise that lives for
+ * the whole stream, a race is created (and its `abort` listener registered)
+ * right before a single `next()`/transformation wait and disposed as soon as
+ * the wait settles. This keeps the abort deferred and its reactions from
+ * accumulating for the stream's lifetime (which would retain every streamed
+ * row, see kysely#2419).
+ *
+ * The abort listener is armed before the operation starts, so an abort that
+ * fires synchronously while the operation is being started still wins the
+ * race and produces {@link ABORTED}.
+ */
+export interface AbortRace {
+  race<T>(promise: Promise<T>): Promise<T | typeof ABORTED>
+  dispose(): void
+}
+
+export function createAbortRace(signal: AbortSignal): AbortRace {
+  const { promise: abortPromise, resolve } = new Deferred<typeof ABORTED>()
+
+  const abortListener = () => resolve(ABORTED)
+  signal.addEventListener('abort', abortListener, { once: true })
+
+  let disposed = false
+
+  return {
+    race<T>(promise: Promise<T>): Promise<T | typeof ABORTED> {
+      return Promise.race([promise, abortPromise])
+    },
+    dispose(): void {
+      if (disposed) {
+        return
+      }
+
+      disposed = true
+      signal.removeEventListener('abort', abortListener)
+      resolve(ABORTED)
+    },
+  }
+}
+
 export async function waitOrAbort<T>(
   promise: Promise<T>,
   signal: AbortSignal | undefined,
